@@ -1,0 +1,56 @@
+name: mbway-pro
+
+services:
+  mbway-api:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    container_name: mbway-api
+    restart: unless-stopped
+    env_file:
+      - /etc/mbway/api.env
+    environment:
+      NODE_ENV: production
+      PORT: "4000"
+      MBWAY_LICENSE_ENGINE_V2: "${MBWAY_LICENSE_ENGINE_V2:-false}"
+    ports:
+      # Isolated loopback binding; avoids XPAY (:8084), XPAY staging (:8085),
+      # AtlasClub (:1348/:3010/:4000), and PiXBrasil (:8080/internal).
+      - "127.0.0.1:8086:4000"
+    networks:
+      - mbway-internal
+      - ingress-edge
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    cpus: "0.50"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:4000/health/live').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+        ]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+networks:
+  mbway-internal:
+    name: mbway-internal
+    driver: bridge
+  ingress-edge:
+    external: true
+    # Override with the verified reverse-proxy Docker network name (e.g. gwd_gwd-net)
+    # via MBWAY_INGRESS_NETWORK before deployment. Never alter AtlasHub services.
+    name: "${MBWAY_INGRESS_NETWORK:-gwd_gwd-net}"
