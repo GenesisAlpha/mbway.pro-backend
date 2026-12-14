@@ -204,16 +204,29 @@ async function createCheckout(req:IncomingMessage,res:ServerResponse,config:AppC
     throw error;
   }
 }
+function brlMinorUnits(value:unknown):bigint|null {
+  if(typeof value!=="number"&&typeof value!=="string") return null;
+  const match=/^(\d{1,16})(?:\.(\d{1,2})0*)?$/.exec(String(value));
+  if(!match?.[1]) return null;
+  return BigInt(match[1])*100n+BigInt((match[2]??"").padEnd(2,"0"));
+}
 async function verifyMisticPayment(payment:Json,config:AppConfig):Promise<void> {
   const providerId=String(payment.provider_transaction_id||payment.client_transaction_id);
   const checked=await mistic(config,"/transactions/check",{transactionId:providerId});
   const tx=(checked.transaction||checked.data?.transaction||checked.data||{}) as Json;
   if(tx.transactionState!=="COMPLETO"||tx.transactionType!=="DEPOSITO") return;
-  const amount=Number(tx.value);
-  if(tx.transactionId!=null && ![providerId,String(payment.client_transaction_id)].includes(String(tx.transactionId))) throw new SupabaseError("Payment reference mismatch.",409);
-  if(!Number.isFinite(amount)||amount!==Number(payment.amount)) throw new SupabaseError("MisticPay amount does not match the order.",409);
+  const expected=brlMinorUnits(payment.amount);
+  const received=brlMinorUnits(tx.value);
+  if(expected===null||expected===0n||received!==expected||
+    String(payment.currency).toUpperCase()!=="BRL"||
+    (tx.currency!=null&&String(tx.currency).toUpperCase()!=="BRL")) {
+    throw new SupabaseError("O valor ou a moeda não corresponde à encomenda.",409);
+  }
+  if(tx.transactionId!=null && ![providerId,String(payment.client_transaction_id)].includes(String(tx.transactionId))) {
+    throw new SupabaseError("A referência não corresponde à encomenda.",409);
+  }
   await rpc(config,"confirm_platform_payment",{
-    p_payment_id:payment.id,p_provider_transaction_id:providerId,p_verified_amount:amount,
+    p_payment_id:payment.id,p_provider_transaction_id:providerId,p_verified_amount:String(tx.value),
     p_verified_currency:"BRL",p_provider_payload:checked
   });
 }
@@ -222,9 +235,12 @@ async function misticWebhook(req:IncomingMessage,res:ServerResponse,config:AppCo
   if(token.length<32) return fail(res,401,"WEBHOOK_UNAUTHORIZED","Webhook token inválido.");
   const payload=await body(req); const txId=String(payload.transactionId||"");
   if(!txId) return fail(res,400,"INVALID_WEBHOOK","transactionId ausente.");
-  const rows=await db(config,`platform_payments?select=*&provider=eq.MISTIC_PAY&webhook_token_hash=eq.${sha(token)}&limit=1`);
+  const hash=sha(token);
+  const rows=await db(config,`platform_payments?select=*&provider=eq.MISTIC_PAY&webhook_token_hash=eq.${hash}&limit=1`);
   const payment=rows?.[0];
-  if(!payment||!payment.webhook_token_hash||String(payment.webhook_token_hash).length!==64||!timingSafeEqual(Buffer.from(sha(token)),Buffer.from(String(payment.webhook_token_hash)))||![String(payment.provider_transaction_id),String(payment.client_transaction_id)].includes(txId))
+  const storedHash=String(payment?.webhook_token_hash??"");
+  if(!payment||!/^[a-f0-9]{64}$/.test(storedHash)||!timingSafeEqual(Buffer.from(hash),Buffer.from(storedHash))||
+    ![payment.provider_transaction_id,payment.client_transaction_id].some((id)=>id!=null&&String(id)===txId))
     return fail(res,401,"WEBHOOK_UNAUTHORIZED","Webhook não reconhecido.");
   await db(config,"webhook_inbox",{method:"POST",headers:{"prefer":"resolution=ignore-duplicates"},body:JSON.stringify({source_adapter:"MISTIC_PAY",external_event_id:`${txId}:${String(payload.status||"UNKNOWN")}`,event_type:"TRANSACTION_STATUS",payload,signature_verified:false,processing_status:"RECEIVED"})}).catch(()=>{});
   if(payload.status==="COMPLETO") await verifyMisticPayment(payment,config);
@@ -245,7 +261,7 @@ async function orderDetail(req:IncomingMessage,res:ServerResponse,config:AppConf
   const {user,merchant}=await merchantContext(req,config);
   const orderId=url.pathname.split("/").pop()||"";
   if(!/^[0-9a-f-]{36}$/i.test(orderId)) return fail(res,400,"INVALID_ORDER_ID","Identificador de encomenda inválido.");
-  const orders=await db(config,`platform_orders?select=*&id=eq.${orderId}&buyer_user_id=eq.${user.id}&merchant_id=eq.${merchant.id}&limit=1`);
+  const orders=await db(config,`platform_orders?select=id,status,currency,base_currency,base_amount,discount_amount,final_amount_eur,amount_brl,fx_rate,created_at,paid_at&id=eq.${orderId}&buyer_user_id=eq.${user.id}&merchant_id=eq.${merchant.id}&limit=1`);
   const order=orders?.[0]; if(!order) return fail(res,404,"ORDER_NOT_FOUND","Encomenda não encontrada.");
   const [items,payments]=await Promise.all([
     db(config,`platform_order_items?select=id,tier_code,tier_name,quantity,unit_price_eur,discount_eur,final_price_eur&order_id=eq.${orderId}`),
