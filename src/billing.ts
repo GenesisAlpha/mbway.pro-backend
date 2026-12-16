@@ -6,7 +6,8 @@ import { getMerchantForUser, getUser, SupabaseError } from "./supabase.js";
 import {
   createXpayCheckoutSession,
   normalizeLicenseTier,
-  verifyXpayWebhookSignature,
+  resolveStoreWithLimits,
+  verifyAndParseXpayWebhook,
   xpayProcessingEnabled,
 } from "./xpay-bridge.js";
 
@@ -470,30 +471,54 @@ async function createXpayBridgedPayment(req: IncomingMessage, res: ServerRespons
   const keyRow = keys?.[0];
   if (!keyRow) return fail(res, 401, "INVALID_API_KEY", "Chave de API inválida ou revogada.");
 
+  // Strict fail-closed: key MUST be bound to an active license owned by this merchant. Never accept client tier fallback.
+  if (!keyRow.license_id) {
+    return fail(res, 403, "LICENSE_REQUIRED", "Esta chave não está associada a uma licença ativa.");
+  }
+
+  const licenses = await db(
+    config,
+    `licenses?select=id,merchant_id,status,tier_code&id=eq.${keyRow.license_id}&merchant_id=eq.${keyRow.merchant_id}&limit=1`,
+  );
+  const lic = licenses?.[0];
+  if (!lic || lic.status !== "ACTIVE") {
+    return fail(res, 403, "LICENSE_INACTIVE", "A licença associada a esta chave não está ativa.");
+  }
+
+  const normalizedTier = normalizeLicenseTier(String(lic.tier_code || ""));
+  if (!normalizedTier) {
+    return fail(res, 403, "LICENSE_TIER_UNSUPPORTED", "Licença sem configuração de processamento autorizada.");
+  }
+
   const input = await body(req);
   const amount = Number(input.amount);
   const currency = String(input.currency || "EUR").trim().toUpperCase();
-  const idempotency = String(req.headers["idempotency-key"] || input.idempotency_key || randomUUID()).trim();
-  const reference = String(input.reference || `MBW-${randomUUID().slice(0, 12)}`).trim();
+  const idempotency = String(req.headers["idempotency-key"] || input.idempotency_key || "").trim();
+  const reference = String(input.reference || `MBW-${randomUUID().slice(0, 12)}`).trim().slice(0, 80);
   if (!Number.isFinite(amount) || amount <= 0 || !/^[A-Z]{3}$/.test(currency)) {
     return fail(res, 400, "INVALID_AMOUNT", "Indique um montante positivo e uma moeda ISO-4217 válida.");
   }
-
-  let tierCode = String(input.license_tier || "").trim();
-  if (keyRow.license_id) {
-    const licenses = await db(
-      config,
-      `merchant_licenses?select=id,status,tier_code&id=eq.${keyRow.license_id}&limit=1`,
-    );
-    const lic = licenses?.[0];
-    if (!lic || lic.status !== "ACTIVE") {
-      return fail(res, 403, "LICENSE_INACTIVE", "A licença associada a esta chave não está ativa.");
-    }
-    tierCode = String(lic.tier_code || tierCode);
+  if (!idempotency || idempotency.length < 8 || idempotency.length > 120) {
+    return fail(res, 400, "IDEMPOTENCY_KEY_REQUIRED", "Indique um header idempotency-key válido.");
   }
-  const normalizedTier = normalizeLicenseTier(tierCode);
-  if (!normalizedTier) {
-    return fail(res, 400, "INVALID_LICENSE_TIER", "Licença sem mapeamento autorizado para Store XPAY.");
+
+  // Enforce D0Limited daily volume cap (200 EUR/day) -> overflow routes to D3
+  let todayVolumeEur = 0;
+  if (normalizedTier === "D0_LIMITED") {
+    const startOfDayUtc = new Date();
+    startOfDayUtc.setUTCHours(0, 0, 0, 0);
+    const recent = await db(
+      config,
+      `payments?select=amount&license_id=eq.${lic.id}&currency=eq.EUR&status=in.(PROCESSING,PENDING,REQUIRES_ACTION,SUCCEEDED)&created_at=gte.${encodeURIComponent(startOfDayUtc.toISOString())}`,
+    );
+    if (Array.isArray(recent)) {
+      todayVolumeEur = recent.reduce((acc, row) => acc + Number(row.amount || 0), 0);
+    }
+  }
+
+  const routed = resolveStoreWithLimits(normalizedTier, todayVolumeEur, amount);
+  if (!routed) {
+    return fail(res, 503, "PROCESSING_UNAVAILABLE", "O processamento não está disponível para esta licença neste momento.");
   }
 
   const amountMinor = Math.round(amount * 100);
@@ -502,17 +527,26 @@ async function createXpayBridgedPayment(req: IncomingMessage, res: ServerRespons
     headers: { prefer: "return=representation" },
     body: JSON.stringify({
       merchant_id: keyRow.merchant_id,
+      license_id: lic.id,
+      settlement_mode: routed.settlementMode,
       amount,
       currency,
       status: "PROCESSING",
       merchant_reference: reference,
       idempotency_key: idempotency,
+      metadata: {
+        license_id: lic.id,
+        settlement_mode: routed.settlementMode,
+        d0_overflow: routed.d0OverflowApplied,
+      },
     }),
   });
   const payment = Array.isArray(paymentRows) ? paymentRows[0] : paymentRows;
 
-  const xpay = await createXpayCheckoutSession(
+  const upstream = await createXpayCheckoutSession(
     {
+      apiKey: routed.apiKey,
+      storeCode: routed.mapping.storeCode,
       tier: normalizedTier,
       amountMinor,
       currency,
@@ -523,99 +557,177 @@ async function createXpayBridgedPayment(req: IncomingMessage, res: ServerRespons
       metadata: {
         mbway_payment_id: String(payment.id),
         mbway_merchant_id: String(keyRow.merchant_id),
-        mbway_license_id: String(keyRow.license_id || ""),
+        mbway_license_id: String(lic.id),
       },
     },
     config,
   );
 
-  if (!xpay.ok || !xpay.sessionId) {
-    await db(config, `payments?id=eq.${payment.id}`, { method: "PATCH", body: JSON.stringify({ status: "FAILED" }) }).catch(() => {});
-    return fail(res, xpay.status, xpay.errorCode ?? "XPAY_UPSTREAM_ERROR", xpay.errorMessage ?? "Erro ao criar sessão XPAY.");
+  // Uncertain outcome (timeout / 5xx): mark PENDING + reconciliation_required, NEVER encourage duplicate charge
+  if (upstream.uncertain) {
+    await db(config, `payments?id=eq.${payment.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ status: "PENDING", reconciliation_required: true }),
+    }).catch(() => {});
+    await db(config, "payment_attempts", {
+      method: "POST",
+      body: JSON.stringify({
+        payment_id: payment.id,
+        status: "PENDING",
+        error_code_internal: upstream.internalErrorCode ?? "UNCERTAIN_OUTCOME",
+        response_summary: { reconciliation_required: true },
+      }),
+    }).catch(() => {});
+    return json(res, 202, {
+      data: {
+        payment_id: payment.id,
+        status: "PENDING",
+        reconciliation_required: true,
+        amount,
+        currency,
+        merchant_reference: reference,
+        settlement_mode: routed.settlementMode,
+      },
+    });
   }
+
+  if (!upstream.ok || !upstream.sessionId) {
+    await db(config, `payments?id=eq.${payment.id}`, { method: "PATCH", body: JSON.stringify({ status: "FAILED" }) }).catch(() => {});
+    await db(config, "payment_attempts", {
+      method: "POST",
+      body: JSON.stringify({
+        payment_id: payment.id,
+        status: "FAILED",
+        error_code_internal: upstream.internalErrorCode ?? "PAYMENT_REJECTED",
+        completed_at: new Date().toISOString(),
+      }),
+    }).catch(() => {});
+    return fail(res, 422, "PAYMENT_CREATE_FAILED", "Não foi possível iniciar o pagamento. Verifique os dados e tente novamente.");
+  }
+
+  await db(config, `payments?id=eq.${payment.id}`, {
+    method: "PATCH",
+    body: JSON.stringify({ status: "REQUIRES_ACTION", external_session_id: upstream.sessionId }),
+  }).catch(() => {});
 
   await db(config, "payment_attempts", {
     method: "POST",
     body: JSON.stringify({
       payment_id: payment.id,
-      internal_provider_reference: xpay.sessionId,
+      internal_provider_reference: upstream.sessionId,
       status: "REQUIRES_ACTION",
-      response_summary: { provider: "XPAY", store_code: xpay.storeCode, checkout_url: xpay.checkoutUrl ?? null },
+      response_summary: { checkout_url: upstream.checkoutUrl ?? null, settlement_mode: routed.settlementMode },
     }),
   }).catch(() => {});
 
+  // Never expose internal provider names, Store codes, credentials, or internal errors to merchant
   json(res, 201, {
     data: {
       payment_id: payment.id,
-      provider: "XPAY",
-      xpay_store_code: xpay.storeCode,
-      xpay_session_id: xpay.sessionId,
-      checkout_url: xpay.checkoutUrl ?? null,
       status: "REQUIRES_ACTION",
+      checkout_url: upstream.checkoutUrl ?? null,
       amount,
       currency,
       merchant_reference: reference,
+      settlement_mode: routed.settlementMode,
     },
   });
 }
 
 async function xpayWebhook(req: IncomingMessage, res: ServerResponse, config: AppConfig): Promise<void> {
   const secret = (config.xpayWebhookSecret ?? process.env.MBWAY_XPAY_WEBHOOK_SECRET ?? "").trim();
-  if (!secret) return fail(res, 503, "WEBHOOK_SECRET_NOT_CONFIGURED", "XPAY webhook secret não configurado.");
+  if (!secret) return fail(res, 503, "WEBHOOK_NOT_CONFIGURED", "Webhook indisponível.");
 
   const raw = await rawBody(req);
   const sig = String(req.headers["x-xpay-signature"] || "");
-  const ts = req.headers["x-xpay-timestamp"] ? String(req.headers["x-xpay-timestamp"]) : undefined;
-  if (!verifyXpayWebhookSignature(raw, sig, secret, ts)) {
-    return fail(res, 401, "INVALID_XPAY_SIGNATURE", "Assinatura XPAY inválida ou expirada.");
+  const verified = verifyAndParseXpayWebhook(raw, sig, secret);
+  if (!verified.valid) {
+    return fail(res, 401, "INVALID_WEBHOOK_SIGNATURE", "Assinatura inválida ou expirada.");
   }
 
-  let event: Json;
-  try {
-    event = JSON.parse(raw.toString("utf8"));
-  } catch {
-    return fail(res, 400, "INVALID_WEBHOOK", "Invalid JSON.");
-  }
+  const { payload, deterministicEventId } = verified;
 
-  const eventId = String(event.id || event.eventId || event.data?.transactionId || randomUUID());
-  const eventType = String(event.event || event.type || "UNKNOWN");
-  const sessionId = String(event.data?.sessionId || event.data?.checkoutSessionId || event.data?.reference || "");
+  // Idempotent dedupe via webhook_inbox unique index (source_adapter, external_event_id)
+  const existingInbox = await db(
+    config,
+    `webhook_inbox?select=id,processing_status&source_adapter=eq.XPAY&external_event_id=eq.${encodeURIComponent(deterministicEventId)}&limit=1`,
+  );
+  if (existingInbox?.[0]?.processing_status === "PROCESSED") {
+    return json(res, 200, { received: true, duplicate: true });
+  }
 
   await db(config, "webhook_inbox", {
     method: "POST",
     headers: { prefer: "resolution=ignore-duplicates" },
     body: JSON.stringify({
       source_adapter: "XPAY",
-      external_event_id: eventId,
-      event_type: eventType,
-      payload: event,
+      external_event_id: deterministicEventId,
+      event_type: payload.event,
+      payload,
       signature_verified: true,
       processing_status: "RECEIVED",
     }),
   }).catch(() => {});
 
-  if (!sessionId) return json(res, 200, { received: true, ignored: true });
-
-  const attempts = await db(
+  // Lookup payment strictly by merchant_reference (created by MBWAY)
+  const payments = await db(
     config,
-    `payment_attempts?select=id,payment_id&internal_provider_reference=eq.${encodeURIComponent(sessionId)}&limit=1`,
+    `payments?select=id,amount,currency,status,merchant_reference&merchant_reference=eq.${encodeURIComponent(payload.merchant_reference)}&limit=1`,
   );
-  const attempt = attempts?.[0];
-  if (!attempt) return json(res, 200, { received: true, unmatched: true });
-
-  const succeeded = ["payment.succeeded", "payment_intent.succeeded", "checkout.session.completed"].includes(eventType);
-  const failed = ["payment.failed", "payment.canceled", "payment_intent.payment_failed"].includes(eventType);
-  if (succeeded || failed) {
-    const status = succeeded ? "SUCCEEDED" : "FAILED";
-    await db(config, `payments?id=eq.${attempt.payment_id}`, {
-      method: "PATCH",
-      body: JSON.stringify({ status, succeeded_at: succeeded ? new Date().toISOString() : null }),
-    });
-    await db(config, `payment_attempts?id=eq.${attempt.id}`, {
-      method: "PATCH",
-      body: JSON.stringify({ status, completed_at: new Date().toISOString(), response_summary: { xpay_event: eventType, event_id: eventId } }),
-    });
+  const payment = payments?.[0];
+  if (!payment) {
+    return json(res, 200, { received: true, unmatched: true });
   }
+
+  // Verify exact minor amount & currency before confirming any state transition
+  const expectedMinor = Math.round(Number(payment.amount) * 100);
+  if (payload.amount !== expectedMinor || payload.currency !== String(payment.currency).trim().toUpperCase()) {
+    await db(config, `payments?id=eq.${payment.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ reconciliation_required: true }),
+    }).catch(() => {});
+    return json(res, 200, { received: true, reconciliation_required: true });
+  }
+
+  // Terminal-state guard: never overwrite SUCCEEDED or REFUNDED
+  if (["SUCCEEDED", "REFUNDED"].includes(String(payment.status))) {
+    await db(
+      config,
+      `webhook_inbox?source_adapter=eq.XPAY&external_event_id=eq.${encodeURIComponent(deterministicEventId)}`,
+      { method: "PATCH", body: JSON.stringify({ processing_status: "PROCESSED" }) },
+    ).catch(() => {});
+    return json(res, 200, { received: true, duplicate: true });
+  }
+
+  const succeeded = payload.status === "succeeded" || payload.event === "payment.succeeded";
+  const failed = payload.status === "failed" || payload.event === "payment.failed";
+  const cancelled = payload.status === "canceled" || payload.event === "payment.canceled";
+
+  if (succeeded || failed || cancelled) {
+    const nextStatus = succeeded ? "SUCCEEDED" : cancelled ? "CANCELLED" : "FAILED";
+    await db(config, `payments?id=eq.${payment.id}&status=not.in.(SUCCEEDED,REFUNDED)`, {
+      method: "PATCH",
+      body: JSON.stringify({
+        status: nextStatus,
+        reconciliation_required: false,
+        succeeded_at: succeeded ? new Date().toISOString() : null,
+      }),
+    });
+    await db(config, `payment_attempts?payment_id=eq.${payment.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({
+        status: nextStatus,
+        completed_at: new Date().toISOString(),
+        response_summary: { event: payload.event, transaction_id: payload.transaction_id },
+      }),
+    }).catch(() => {});
+    await db(
+      config,
+      `webhook_inbox?source_adapter=eq.XPAY&external_event_id=eq.${encodeURIComponent(deterministicEventId)}`,
+      { method: "PATCH", body: JSON.stringify({ processing_status: "PROCESSED" }) },
+    ).catch(() => {});
+  }
+
   json(res, 200, { received: true, matched: true });
 }
 
