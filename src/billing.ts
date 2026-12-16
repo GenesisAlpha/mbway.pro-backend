@@ -3,6 +3,12 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AppConfig } from "./config.js";
 import { parseCart, isCheckoutId, normalizeCpf, type CartItem } from "./license-cart.js";
 import { getMerchantForUser, getUser, SupabaseError } from "./supabase.js";
+import {
+  createXpayCheckoutSession,
+  normalizeLicenseTier,
+  verifyXpayWebhookSignature,
+  xpayProcessingEnabled,
+} from "./xpay-bridge.js";
 
 type Json = Record<string, any>;
 const MISTIC_BASE = "https://api.misticpay.com/api";
@@ -453,6 +459,166 @@ async function stripeWebhook(req:IncomingMessage,res:ServerResponse,config:AppCo
   }
   json(res,200,{received:true});
 }
+async function createXpayBridgedPayment(req: IncomingMessage, res: ServerResponse, config: AppConfig): Promise<void> {
+  const apiKey = String(req.headers["x-mbway-api-key"] || "").trim();
+  if (!apiKey) return fail(res, 401, "API_KEY_REQUIRED", "Forneça a chave da licença no header x-mbway-api-key.");
+
+  const keys = await db(
+    config,
+    `merchant_api_keys?select=id,merchant_id,license_id,status&key_hash=eq.${sha(apiKey)}&status=eq.ACTIVE&limit=1`,
+  );
+  const keyRow = keys?.[0];
+  if (!keyRow) return fail(res, 401, "INVALID_API_KEY", "Chave de API inválida ou revogada.");
+
+  const input = await body(req);
+  const amount = Number(input.amount);
+  const currency = String(input.currency || "EUR").trim().toUpperCase();
+  const idempotency = String(req.headers["idempotency-key"] || input.idempotency_key || randomUUID()).trim();
+  const reference = String(input.reference || `MBW-${randomUUID().slice(0, 12)}`).trim();
+  if (!Number.isFinite(amount) || amount <= 0 || !/^[A-Z]{3}$/.test(currency)) {
+    return fail(res, 400, "INVALID_AMOUNT", "Indique um montante positivo e uma moeda ISO-4217 válida.");
+  }
+
+  let tierCode = String(input.license_tier || "").trim();
+  if (keyRow.license_id) {
+    const licenses = await db(
+      config,
+      `merchant_licenses?select=id,status,tier_code&id=eq.${keyRow.license_id}&limit=1`,
+    );
+    const lic = licenses?.[0];
+    if (!lic || lic.status !== "ACTIVE") {
+      return fail(res, 403, "LICENSE_INACTIVE", "A licença associada a esta chave não está ativa.");
+    }
+    tierCode = String(lic.tier_code || tierCode);
+  }
+  const normalizedTier = normalizeLicenseTier(tierCode);
+  if (!normalizedTier) {
+    return fail(res, 400, "INVALID_LICENSE_TIER", "Licença sem mapeamento autorizado para Store XPAY.");
+  }
+
+  const amountMinor = Math.round(amount * 100);
+  const paymentRows = await db(config, "payments", {
+    method: "POST",
+    headers: { prefer: "return=representation" },
+    body: JSON.stringify({
+      merchant_id: keyRow.merchant_id,
+      amount,
+      currency,
+      status: "PROCESSING",
+      merchant_reference: reference,
+      idempotency_key: idempotency,
+    }),
+  });
+  const payment = Array.isArray(paymentRows) ? paymentRows[0] : paymentRows;
+
+  const xpay = await createXpayCheckoutSession(
+    {
+      tier: normalizedTier,
+      amountMinor,
+      currency,
+      reference,
+      idempotencyKey: idempotency,
+      customerEmail: input.customer?.email ? String(input.customer.email) : undefined,
+      customerName: input.customer?.name ? String(input.customer.name) : undefined,
+      metadata: {
+        mbway_payment_id: String(payment.id),
+        mbway_merchant_id: String(keyRow.merchant_id),
+        mbway_license_id: String(keyRow.license_id || ""),
+      },
+    },
+    config,
+  );
+
+  if (!xpay.ok || !xpay.sessionId) {
+    await db(config, `payments?id=eq.${payment.id}`, { method: "PATCH", body: JSON.stringify({ status: "FAILED" }) }).catch(() => {});
+    return fail(res, xpay.status, xpay.errorCode ?? "XPAY_UPSTREAM_ERROR", xpay.errorMessage ?? "Erro ao criar sessão XPAY.");
+  }
+
+  await db(config, "payment_attempts", {
+    method: "POST",
+    body: JSON.stringify({
+      payment_id: payment.id,
+      internal_provider_reference: xpay.sessionId,
+      status: "REQUIRES_ACTION",
+      response_summary: { provider: "XPAY", store_code: xpay.storeCode, checkout_url: xpay.checkoutUrl ?? null },
+    }),
+  }).catch(() => {});
+
+  json(res, 201, {
+    data: {
+      payment_id: payment.id,
+      provider: "XPAY",
+      xpay_store_code: xpay.storeCode,
+      xpay_session_id: xpay.sessionId,
+      checkout_url: xpay.checkoutUrl ?? null,
+      status: "REQUIRES_ACTION",
+      amount,
+      currency,
+      merchant_reference: reference,
+    },
+  });
+}
+
+async function xpayWebhook(req: IncomingMessage, res: ServerResponse, config: AppConfig): Promise<void> {
+  const secret = (config.xpayWebhookSecret ?? process.env.MBWAY_XPAY_WEBHOOK_SECRET ?? "").trim();
+  if (!secret) return fail(res, 503, "WEBHOOK_SECRET_NOT_CONFIGURED", "XPAY webhook secret não configurado.");
+
+  const raw = await rawBody(req);
+  const sig = String(req.headers["x-xpay-signature"] || "");
+  const ts = req.headers["x-xpay-timestamp"] ? String(req.headers["x-xpay-timestamp"]) : undefined;
+  if (!verifyXpayWebhookSignature(raw, sig, secret, ts)) {
+    return fail(res, 401, "INVALID_XPAY_SIGNATURE", "Assinatura XPAY inválida ou expirada.");
+  }
+
+  let event: Json;
+  try {
+    event = JSON.parse(raw.toString("utf8"));
+  } catch {
+    return fail(res, 400, "INVALID_WEBHOOK", "Invalid JSON.");
+  }
+
+  const eventId = String(event.id || event.eventId || event.data?.transactionId || randomUUID());
+  const eventType = String(event.event || event.type || "UNKNOWN");
+  const sessionId = String(event.data?.sessionId || event.data?.checkoutSessionId || event.data?.reference || "");
+
+  await db(config, "webhook_inbox", {
+    method: "POST",
+    headers: { prefer: "resolution=ignore-duplicates" },
+    body: JSON.stringify({
+      source_adapter: "XPAY",
+      external_event_id: eventId,
+      event_type: eventType,
+      payload: event,
+      signature_verified: true,
+      processing_status: "RECEIVED",
+    }),
+  }).catch(() => {});
+
+  if (!sessionId) return json(res, 200, { received: true, ignored: true });
+
+  const attempts = await db(
+    config,
+    `payment_attempts?select=id,payment_id&internal_provider_reference=eq.${encodeURIComponent(sessionId)}&limit=1`,
+  );
+  const attempt = attempts?.[0];
+  if (!attempt) return json(res, 200, { received: true, unmatched: true });
+
+  const succeeded = ["payment.succeeded", "payment_intent.succeeded", "checkout.session.completed"].includes(eventType);
+  const failed = ["payment.failed", "payment.canceled", "payment_intent.payment_failed"].includes(eventType);
+  if (succeeded || failed) {
+    const status = succeeded ? "SUCCEEDED" : "FAILED";
+    await db(config, `payments?id=eq.${attempt.payment_id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ status, succeeded_at: succeeded ? new Date().toISOString() : null }),
+    });
+    await db(config, `payment_attempts?id=eq.${attempt.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ status, completed_at: new Date().toISOString(), response_summary: { xpay_event: eventType, event_id: eventId } }),
+    });
+  }
+  json(res, 200, { received: true, matched: true });
+}
+
 export async function handleBillingRequest(req:IncomingMessage,res:ServerResponse,config:AppConfig,url:URL):Promise<boolean> {
   const path=url.pathname;
   try {
@@ -462,13 +628,14 @@ export async function handleBillingRequest(req:IncomingMessage,res:ServerRespons
     if(req.method==="GET"&&path.startsWith("/api/billing/orders/")&&(path.split("/").pop()||"").length===36){await orderDetail(req,res,config,url);return true;}
     if(req.method==="GET"&&path==="/api/licenses/me"){await myOrders(req,res,config,url);return true;}
     if(req.method==="POST"&&path==="/api/webhooks/misticpay"){await misticWebhook(req,res,config,url);return true;}
+    if(req.method==="POST"&&path==="/api/webhooks/xpay"){await xpayWebhook(req,res,config);return true;}
     if(req.method==="POST"&&path==="/api/providers/stripe/connect"){fail(res,410,"PROVIDER_SETUP_RETIRED","A configuração direta de meios de pagamento não está disponível nesta fase.");return true;}
     if(req.method==="GET"&&path==="/api/providers"){fail(res,410,"PROVIDER_SETUP_RETIRED","A configuração direta de meios de pagamento não está disponível nesta fase.");return true;}
     if(req.method==="POST"&&path==="/api/merchant/api-keys"){if(licenseEngineV2()) await issueLicenseKey(req,res,config); else fail(res,503,"LICENSE_KEY_PROVISIONING_PENDING","A emissão de chaves por licença ainda não está disponível.");return true;}
     if(req.method==="GET"&&path==="/api/merchant/api-keys"){await merchantApiKeys(req,res,config);return true;}
     if(req.method==="DELETE"&&path.startsWith("/api/merchant/api-keys/")){await revokeMerchantApiKey(req,res,config,url);return true;}
     if(req.method==="GET"&&path==="/api/payments"){await listMerchantPayments(req,res,config);return true;}
-    if(req.method==="POST"&&path==="/api/payments"){fail(res,503,"PROCESSING_NOT_AVAILABLE","O processamento de clientes finais ainda não está disponível.");return true;}
+    if(req.method==="POST"&&path==="/api/payments"){if(xpayProcessingEnabled()) await createXpayBridgedPayment(req,res,config); else fail(res,503,"PROCESSING_NOT_AVAILABLE","O processamento de clientes finais ainda não está disponível.");return true;}
     if(req.method==="GET"&&path==="/api/admin/billing"){await adminBilling(req,res,config);return true;}
     if(req.method==="POST"&&path==="/api/webhooks/stripe"){await stripeWebhook(req,res,config);return true;}
     return false;

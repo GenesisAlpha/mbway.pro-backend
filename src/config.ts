@@ -8,6 +8,8 @@ export interface AppConfig {
   misticPayClientSecret?: string | null;
   misticPayApiBase?: string | null;
   credentialsEncryptionKey?: string | null;
+  xpayApiBaseUrl?: string | null;
+  xpayWebhookSecret?: string | null;
 }
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const rawPort = Number(env.PORT ?? 4000);
@@ -24,6 +26,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     misticPayClientSecret: env.MISTIC_PAY_CLIENT_SECRET ?? env.MISTIC_PAY_ACCESS_CLIENT_SECRET ?? null,
     misticPayApiBase: (env.MISTIC_PAY_API_BASE ?? "https://api.misticpay.com/api").replace(/\/$/, ""),
     credentialsEncryptionKey: env.MBWAY_CREDENTIALS_ENCRYPTION_KEY ?? null,
+    xpayApiBaseUrl: (env.XPAY_API_BASE_URL ?? "https://api.xpay.expert").replace(/\/$/, ""),
+    xpayWebhookSecret: env.MBWAY_XPAY_WEBHOOK_SECRET ?? null,
   };
 }
 export function hasSupabaseConfig(config: AppConfig): boolean {
