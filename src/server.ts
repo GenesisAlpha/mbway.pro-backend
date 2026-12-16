@@ -47,16 +47,27 @@ function bearerToken(request: IncomingMessage): string | null {
   return token.length > 20 ? token : null;
 }
 
+function parseAllowedOrigins(raw: string): Set<string> {
+  return new Set(
+    raw
+      .split(",")
+      .map((item) => item.trim().replace(/\/$/, ""))
+      .filter(Boolean),
+  );
+}
+
 function applyCors(request: IncomingMessage, response: ServerResponse, config: AppConfig): boolean {
-  const origin = request.headers.origin;
-  if (origin && origin === config.allowedOrigin) {
+  const origin = request.headers.origin?.trim().replace(/\/$/, "");
+  const allowedOrigins = parseAllowedOrigins(config.allowedOrigin);
+  const matched = Boolean(origin && allowedOrigins.has(origin));
+  if (origin && matched) {
     response.setHeader("access-control-allow-origin", origin);
     response.setHeader("vary", "Origin");
     response.setHeader("access-control-allow-methods", "GET, POST, OPTIONS");
     response.setHeader("access-control-allow-headers", "authorization, content-type, x-mbway-api-key, idempotency-key");
     response.setHeader("access-control-max-age", "600");
   }
-  return Boolean(origin && origin === config.allowedOrigin);
+  return matched;
 }
 
 function safeAuthError(error: unknown): { status: number; code: string; message: string } {

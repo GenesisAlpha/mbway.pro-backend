@@ -79,6 +79,25 @@ test("CORS only allows the configured frontend origin", async () => {
   });
 });
 
+test("CORS supports explicit comma-separated origin allowlist", async () => {
+  const multiConfig: AppConfig = {
+    port: 4000,
+    supabaseUrl: "https://example.supabase.co",
+    supabasePublishableKey: "sb_publishable_test",
+    allowedOrigin: "https://mbway.pro, https://www.mbway.pro",
+  };
+  await withServer(async (baseUrl) => {
+    const apex = await fetch(`${baseUrl}/health/live`, { headers: { origin: "https://mbway.pro" } });
+    assert.equal(apex.headers.get("access-control-allow-origin"), "https://mbway.pro");
+
+    const www = await fetch(`${baseUrl}/health/live`, { headers: { origin: "https://www.mbway.pro" } });
+    assert.equal(www.headers.get("access-control-allow-origin"), "https://www.mbway.pro");
+
+    const evil = await fetch(`${baseUrl}/health/live`, { headers: { origin: "https://evil.example" } });
+    assert.equal(evil.headers.get("access-control-allow-origin"), null);
+  }, multiConfig);
+});
+
 test("unknown routes return a generic 404", async () => {
   await withServer(async (baseUrl) => {
     const response = await fetch(`${baseUrl}/unknown`);
