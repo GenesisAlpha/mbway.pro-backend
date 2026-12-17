@@ -1,7 +1,7 @@
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AppConfig } from "./config.js";
-import { parseCart, isCheckoutId, normalizeCpf, type CartItem } from "./license-cart.js";
+import { parseCart, isCheckoutId, type CartItem } from "./license-cart.js";
 import { getMerchantForUser, getUser, SupabaseError } from "./supabase.js";
 import {
   createXpayCheckoutSession,
@@ -103,113 +103,51 @@ function minorUnits(amount:number,currency:string):number {
 }
 function licenseEngineV2():boolean { return process.env.MBWAY_LICENSE_ENGINE_V2==="true"; }
 
+const manualRails = ["PIX_BRL","IBAN_EUR","IBAN_GBP","USDT_ERC20","USDT_TRC20","USDT_SOLANA","BTC_BITCOIN"];
 async function createCheckoutV2(req:IncomingMessage,res:ServerResponse,config:AppConfig):Promise<void> {
   const {user,merchant}=await merchantContext(req,config);
   await requireMerchantOwner(user.id,merchant as Json,config);
   const input=await body(req);
-  if(!isCheckoutId(input.request_id)) return fail(res,400,"INVALID_REQUEST_ID","O identificador de checkout deve ser um UUID v4.");
+  if(!isCheckoutId(input.request_id)) return fail(res,400,"INVALID_REQUEST_ID","Identificador UUID v4 obrigatório.");
+  if(!manualRails.includes(input.rail)) return fail(res,400,"INVALID_RAIL","Seleciona um meio de pagamento disponível.");
   let cart:CartItem[];
-  try { cart=parseCart(input.items); } catch { return fail(res,400,"INVALID_CART","Seleciona entre 1 e 20 licenças válidas."); }
-  const payerName=String(input.payer_name||merchant.display_name||"").trim().slice(0,120);
-  const payerDocument=normalizeCpf(input.payer_document);
-  if(payerName.length<2||!payerDocument) return fail(res,400,"INVALID_CHECKOUT","Nome e CPF válido são obrigatórios.");
-  if(!config.misticPayClientId||!config.misticPayClientSecret) return fail(res,503,"BILLING_NOT_CONFIGURED","A cobrança PIX ainda não está configurada.");
-  // A previously reserved operation must keep its original quote and must never create a second PIX.
-  const previous=await db(config,`platform_orders?select=fx_rate&id=eq.${input.request_id}&buyer_user_id=eq.${user.id}&merchant_id=eq.${merchant.id}&limit=1`);
-  let rate=Number(previous?.[0]?.fx_rate);
-  if(!Number.isFinite(rate)||rate<=0){
-    const response=await fetch("https://open.er-api.com/v6/latest/EUR",{cache:"no-store",signal:AbortSignal.timeout(10000)});
-    const fx=await response.json() as Json; rate=Number(fx?.rates?.BRL);
-    if(!response.ok||fx.result!=="success"||!Number.isFinite(rate)||rate<=0) throw new SupabaseError("Cotação indisponível.",503);
-  }
-  const token=randomBytes(32).toString("base64url");
-  const checkout=await rpc(config,"create_license_checkout",{
-    p_order_id:input.request_id,p_buyer_user_id:user.id,p_merchant_id:merchant.id,p_items:cart,
-    p_fx_rate:rate,p_webhook_token_hash:sha(token)
+  try { cart=parseCart(input.items??[{tier_code:input.tier_code,quantity:1}]); }
+  catch { return fail(res,400,"INVALID_CART","Seleciona entre 1 e 20 licenças válidas."); }
+  const checkout=await rpc(config,"create_manual_license_checkout",{
+    p_order_id:input.request_id,p_buyer_user_id:user.id,p_merchant_id:merchant.id,p_items:cart,p_rail_id:input.rail
   }) as Json;
-  if(checkout.created!==true){
-    const {client_reference,created,...publicCheckout}=checkout;
-    return json(res,200,{data:publicCheckout,idempotent_replay:true});
-  }
-  const webhookUrl=`${process.env.MBWAY_PUBLIC_API_URL||"https://api.mbway.pro"}/api/webhooks/misticpay?token=${encodeURIComponent(token)}`;
-  try {
-    const response=await mistic(config,"/transactions/create",{
-      amount:Number(checkout.amount_brl),payerName,payerDocument,transactionId:checkout.client_reference,
-      description:"MBWAY.PRO - Licenças",projectWebhook:webhookUrl
-    });
-    const data=response.data||{};
-    const pix={copy_paste:data.copyPaste||null,qr_code_base64:data.qrCodeBase64||null,qr_code_url:data.qrcodeUrl||null};
-    if(!pix.copy_paste&&!pix.qr_code_base64&&!pix.qr_code_url) throw new Error("PIX response incomplete");
-    // Do not downgrade a payment confirmed by a concurrent webhook.
-    await db(config,`platform_payments?id=eq.${checkout.payment_id}&status=eq.VERIFYING`,{
-      method:"PATCH",body:JSON.stringify({status:"PENDING",provider_transaction_id:String(data.transactionId||checkout.client_reference),
-        pix_copy_paste:pix.copy_paste,pix_qr_code_base64:pix.qr_code_base64,pix_qr_code_url:pix.qr_code_url})
-    });
-    return json(res,201,{data:{order_id:checkout.order_id,payment_id:checkout.payment_id,status:checkout.status,payment_status:"PENDING",amount_eur:checkout.amount_eur,amount_brl:checkout.amount_brl,fx_rate:checkout.fx_rate,currency:"BRL",pix}});
-  } catch {
-    // An upstream timeout is not proof of failure. Keep the reservation; no second create call.
-    return json(res,202,{data:{order_id:checkout.order_id,payment_id:checkout.payment_id,status:checkout.status,payment_status:"VERIFYING",amount_eur:checkout.amount_eur,amount_brl:checkout.amount_brl,fx_rate:checkout.fx_rate,currency:"BRL",pix:{},message:"Pagamento em verificação. Não repitas a cobrança."}});
-  }
+  const {created,...data}=checkout;
+  json(res,created===true?201:200,{data,idempotent_replay:created!==true});
 }
-
-async function createCheckout(req:IncomingMessage,res:ServerResponse,config:AppConfig):Promise<void> {
+async function listManualRails(req:IncomingMessage,res:ServerResponse,config:AppConfig):Promise<void> {
+  await merchantContext(req,config);
+  const rows=await db(config,"license_billing_rails?select=id,currency,network,rate_expires_at&enabled=eq.true");
+  json(res,200,{data:(rows||[]).filter((r:Json)=>r.currency==="EUR"||Date.parse(r.rate_expires_at)>Date.now())});
+}
+async function declareManual(req:IncomingMessage,res:ServerResponse,config:AppConfig,orderId:string):Promise<void> {
   const {user,merchant}=await merchantContext(req,config);
-  if(!config.misticPayClientId||!config.misticPayClientSecret) return fail(res,503,"BILLING_NOT_CONFIGURED","A cobrança PIX ainda não está configurada.");
+  await requireMerchantOwner(user.id,merchant as Json,config);
   const input=await body(req);
-  if(input.items!==undefined) return fail(res,503,"MULTI_LICENSE_NOT_READY","A compra de várias licenças ainda não está disponível.");
-  const tierCode=String(input.tier_code||"").trim().toUpperCase();
-  const payerName=String(input.payer_name||merchant.display_name||"").trim().slice(0,120);
-  const payerDocument=String(input.payer_document||"").replace(/\D/g,"");
-  if(!/^[A-Z0-9_]{3,40}$/.test(tierCode)||payerName.length<2||!/^\d{11}$/.test(payerDocument))
-    return fail(res,400,"INVALID_CHECKOUT","Plano, nome do pagador e CPF válido são obrigatórios.");
-  const catalog=await db(config,`public_catalog?select=code,name,original_price_eur,current_price_eur,discount_percent&code=eq.${encodeURIComponent(tierCode)}`);
-  if(!Array.isArray(catalog)||!catalog[0]) return fail(res,404,"PLAN_NOT_FOUND","Plano indisponível.");
-  const tierRows=await db(config,`tiers?select=terms_version,commercial_config&code=eq.${encodeURIComponent(tierCode)}&limit=1`);
-  const tier=tierRows?.[0]; const plan=catalog[0];
-  const eur=Number(plan.current_price_eur); const original=Number(plan.original_price_eur);
-  if(!Number.isFinite(eur)||eur<=0) throw new SupabaseError("Invalid catalog price.",500);
-  const fxResponse=await fetch("https://open.er-api.com/v6/latest/EUR",{cache:"no-store"});
-  const fx=await fxResponse.json() as Json;
-  const rate=Number(fx?.rates?.BRL);
-  if(!fxResponse.ok||fx.result!=="success"||!Number.isFinite(rate)||rate<=0) throw new SupabaseError("Live EUR/BRL quote is unavailable.",503);
-  const brl=Math.round(eur*rate*100)/100;
-  const orderId=randomUUID(); const clientRef=`MBP-${orderId}`; const webhookToken=randomBytes(32).toString("base64url");
-  const orderRows=await db(config,"platform_orders",{method:"POST",headers:{"prefer":"return=representation"},body:JSON.stringify({
-    id:orderId,buyer_user_id:user.id,merchant_id:merchant.id,status:"PENDING_PAYMENT",currency:"BRL",base_currency:"EUR",
-    base_amount:original,discount_amount:Math.max(0,original-eur),final_amount_eur:eur,fx_rate:rate,
-    fx_source:"open.er-api.com",fx_quoted_at:new Date().toISOString(),amount_brl:brl,description:`MBWAY.PRO ${plan.name} permanent access`
-  })});
-  const order=Array.isArray(orderRows)?orderRows[0]:orderRows;
-  const itemRows=await db(config,"platform_order_items",{method:"POST",headers:{"prefer":"return=representation"},body:JSON.stringify({
-    order_id:order.id,tier_code:tierCode,tier_name:plan.name,quantity:1,unit_price_eur:original,
-    discount_eur:Math.max(0,original-eur),final_price_eur:eur,terms_version:tier?.terms_version||null,
-    commercial_config_snapshot:tier?.commercial_config||{}
-  })});
-  const paymentRows=await db(config,"platform_payments",{method:"POST",headers:{"prefer":"return=representation"},body:JSON.stringify({
-    order_id:order.id,provider:"MISTIC_PAY",status:"PENDING",client_transaction_id:clientRef,
-    amount:brl,currency:"BRL",webhook_token_hash:sha(webhookToken)
-  })});
-  const payment=Array.isArray(paymentRows)?paymentRows[0]:paymentRows;
-  const webhookUrl=`${process.env.MBWAY_PUBLIC_API_URL||"https://api.mbway.pro"}/api/webhooks/misticpay?token=${encodeURIComponent(webhookToken)}`;
-  try {
-    const created=await mistic(config,"/transactions/create",{
-      amount:brl,payerName,payerDocument,transactionId:clientRef,
-      description:`MBWAY.PRO - ${plan.name}`,projectWebhook:webhookUrl
-    });
-    const data=created.data||{};
-    await db(config,`platform_payments?id=eq.${payment.id}`,{method:"PATCH",headers:{"prefer":"return=minimal"},body:JSON.stringify({
-      provider_transaction_id:String(data.transactionId||clientRef),
-      pix_copy_paste:data.copyPaste||null,pix_qr_code_base64:data.qrCodeBase64||null,pix_qr_code_url:data.qrcodeUrl||null,
-      provider_payload:created
-    })});
-    json(res,201,{data:{order_id:order.id,payment_id:payment.id,status:"PENDING_PAYMENT",plan:tierCode,
-      amount_eur:eur,amount_brl:brl,currency:"BRL",fx_rate:rate,
-      pix:{copy_paste:data.copyPaste||null,qr_code_base64:data.qrCodeBase64||null,qr_code_url:data.qrcodeUrl||null},
-      expires_at:null}});
-  } catch(error) {
-    await db(config,`platform_payments?id=eq.${payment.id}`,{method:"PATCH",body:JSON.stringify({status:"FAILED"})}).catch(()=>{});
-    throw error;
-  }
+  if(!isCheckoutId(orderId)||typeof input.reference!=="string"||input.reference.trim().length<4||input.reference.trim().length>180)
+    return fail(res,400,"INVALID_REFERENCE","Indica uma referência válida.");
+  const data=await rpc(config,"declare_manual_license_payment",{p_order_id:orderId,p_buyer_user_id:user.id,p_merchant_id:merchant.id,p_reference:input.reference});
+  json(res,200,{data});
+}
+async function confirmManual(req:IncomingMessage,res:ServerResponse,config:AppConfig):Promise<void> {
+  const token=authToken(req); if(!token) throw new SupabaseError("Authentication required.",401);
+  const user=await getUser(config,token);
+  if(!user.email_confirmed_at) throw new SupabaseError("EMAIL_NOT_VERIFIED",403);
+  const admins=await db(config,`admin_members?select=role&user_id=eq.${user.id}&limit=1`);
+  if(!["SUPER_ADMIN","FINANCE_ADMIN"].includes(admins?.[0]?.role)) throw new SupabaseError("FINANCE_REVIEW_REQUIRED",403);
+  const input=await body(req);
+  if(!isCheckoutId(input.payment_id)||input.verified_funds!==true||
+    typeof input.received_amount!=="string"||!/^\d{1,22}(?:\.\d{1,8})?$/.test(input.received_amount)||
+    !["BRL","EUR","GBP","USDT","BTC"].includes(input.currency)||
+    typeof input.transaction_reference!=="string"||input.transaction_reference.trim().length<4||input.transaction_reference.length>180||
+    typeof input.reason!=="string"||input.reason.trim().length<12||input.reason.length>500)
+    return fail(res,400,"INVALID_CONFIRMATION","Confirmação independente, referência, montante exato e motivo obrigatórios.");
+  const data=await rpc(config,"confirm_manual_license_payment",{p_payment_id:input.payment_id,p_provider_transaction_id:input.transaction_reference,p_verified_amount:input.received_amount,p_verified_currency:input.currency,p_actor:user.id,p_reason:input.reason});
+  json(res,200,{data});
 }
 function brlMinorUnits(value:unknown):bigint|null {
   if(typeof value!=="number"&&typeof value!=="string") return null;
@@ -272,7 +210,7 @@ async function orderDetail(req:IncomingMessage,res:ServerResponse,config:AppConf
   const order=orders?.[0]; if(!order) return fail(res,404,"ORDER_NOT_FOUND","Encomenda não encontrada.");
   const [items,payments]=await Promise.all([
     db(config,`platform_order_items?select=id,tier_code,tier_name,quantity,unit_price_eur,discount_eur,final_price_eur&order_id=eq.${orderId}`),
-    db(config,`platform_payments?select=id,status,amount,currency,pix_copy_paste,pix_qr_code_base64,pix_qr_code_url,confirmed_at,created_at&order_id=eq.${orderId}&order=created_at.desc&limit=1`)
+    db(config,`platform_payments?select=id,status,amount,currency,pix_copy_paste,pix_qr_code_base64,pix_qr_code_url,confirmed_at,created_at${licenseEngineV2()?",manual_rail_id,manual_instructions,declared_at":""}&order_id=eq.${orderId}&order=created_at.desc&limit=1`)
   ]);
   json(res,200,{data:{...order,items,payment:payments?.[0]||null}});
 }
@@ -345,7 +283,7 @@ async function adminBilling(req:IncomingMessage,res:ServerResponse,config:AppCon
   if(!["SUPER_ADMIN","FINANCE_ADMIN","PROVIDER_ADMIN","OPERATIONS_ADMIN","SUPPORT"].includes(String(role))) throw new SupabaseError("ADMIN_REQUIRED",403);
   const orders=await db(config,"platform_orders?select=id,buyer_user_id,merchant_id,status,currency,final_amount_eur,amount_brl,fx_rate,created_at,paid_at&order=created_at.desc&limit=100");
   const ids=(orders||[]).map((o:Json)=>o.id).filter(Boolean);
-  const payments=ids.length?await db(config,`platform_payments?select=id,order_id,status,provider,provider_transaction_id,amount,currency,confirmed_at&order_id=in.(${ids.join(",")})`):[];
+  const payments=ids.length?await db(config,`platform_payments?select=id,order_id,status,provider,provider_transaction_id,amount,currency,confirmed_at${licenseEngineV2()?",manual_rail_id,declared_reference,declared_at":""}&order_id=in.(${ids.join(",")})`):[];
   const merchants=ids.length?await db(config,`merchants?select=id,display_name,company_name,email&id=in.(${(orders||[]).map((o:Json)=>o.merchant_id).join(",")})`):[];
   const result=(orders||[]).map((o:Json)=>({...o,merchant:(merchants||[]).find((m:Json)=>m.id===o.merchant_id)||null,
     payment:(payments||[]).find((p:Json)=>p.order_id===o.id)||null}));
@@ -735,7 +673,10 @@ async function xpayWebhook(req: IncomingMessage, res: ServerResponse, config: Ap
 export async function handleBillingRequest(req:IncomingMessage,res:ServerResponse,config:AppConfig,url:URL):Promise<boolean> {
   const path=url.pathname;
   try {
-    if(req.method==="POST"&&path==="/api/billing/checkout"){if(licenseEngineV2()) await createCheckoutV2(req,res,config); else await createCheckout(req,res,config);return true;}
+    if(req.method==="POST"&&path==="/api/billing/checkout"){if(licenseEngineV2()) await createCheckoutV2(req,res,config); else fail(res,503,"LICENSE_ENGINE_NOT_READY","Aquisição de licenças temporariamente indisponível.");return true;}
+    if(req.method==="GET"&&path==="/api/billing/rails"){if(licenseEngineV2()) await listManualRails(req,res,config);else json(res,200,{data:[]});return true;}
+    if(req.method==="POST"&&path==="/api/admin/billing/confirm-manual"){if(licenseEngineV2()) await confirmManual(req,res,config);else fail(res,503,"LICENSE_ENGINE_NOT_READY","Indisponível.");return true;}
+    if(req.method==="POST"&&/^\/api\/billing\/orders\/[a-f0-9-]{36}\/declare$/i.test(path)){if(licenseEngineV2()) await declareManual(req,res,config,path.split("/")[4]!);else fail(res,503,"LICENSE_ENGINE_NOT_READY","Indisponível.");return true;}
     if(req.method==="POST"&&/^\/api\/billing\/orders\/[a-f0-9-]{36}\/reconcile$/i.test(path)){if(!licenseEngineV2()) fail(res,503,"RECONCILIATION_NOT_AVAILABLE","Verificação temporariamente indisponível.");else await reconcileLicenseOrder(req,res,config,url);return true;}
     if(req.method==="GET"&&path==="/api/billing/orders"){await myOrders(req,res,config,url);return true;}
     if(req.method==="GET"&&path.startsWith("/api/billing/orders/")&&(path.split("/").pop()||"").length===36){await orderDetail(req,res,config,url);return true;}

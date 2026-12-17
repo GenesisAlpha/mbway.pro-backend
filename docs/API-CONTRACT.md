@@ -22,7 +22,11 @@ All active runtime handlers are served under `/api/*` (and health probes under `
 - `DELETE /api/merchant/api-keys/:id` — Revoke an active API key
 
 ## Platform License Billing
-- `POST /api/billing/checkout` — Create license checkout order (V2 idempotent multi-license cart when `MBWAY_LICENSE_ENGINE_V2=true`)
+- `GET /api/billing/rails` — Authenticated list of currently approved fixed-destination methods; unavailable or expired rails are omitted.
+- `POST /api/billing/checkout` — Manual checkout; body `{"request_id":"UUID-v4","rail":"IBAN_EUR","items":[{"tier_code":"D0_LIMITED","quantity":1}]}`. Returns order/payment IDs, exact amount (decimal string), currency and frozen receiving instructions. Reuse request_id for retries. No new MisticPay charge.
+- `POST /api/billing/orders/:id/declare` — Owner submits `{"reference":"bank transaction reference"}` after transfer. Declaration is pending independent review, not payment confirmation.
+- `POST /api/admin/billing/confirm-manual` — Finance/Super Admin only, body `{"payment_id":"UUID-v4","received_amount":"5.00","currency":"EUR","transaction_reference":"verified bank transaction","verified_funds":true,"reason":"Independent receipt verification"}`. Exact amount/currency required, unique verified reference. Confirm against receiving account and cross-platform receipt history before submitting. Licenses are issued transactionally; processing authorization remains separate.
+- All new rails start disabled. The engine flag gates new checkout, declaration and confirmation. Legacy reconciliation/webhooks are retained for existing orders only.
 - `GET /api/billing/orders` — List merchant's license orders
 - `GET /api/billing/orders/:id` — Order detail & payment status
 - `POST /api/billing/orders/:id/reconcile` — Trigger reconciliation check (never auto-confirms without independent provider verification)
