@@ -502,46 +502,47 @@ async function createXpayBridgedPayment(req: IncomingMessage, res: ServerRespons
     return fail(res, 400, "IDEMPOTENCY_KEY_REQUIRED", "Indique um header idempotency-key válido.");
   }
 
-  // Enforce D0Limited daily volume cap (200 EUR/day) -> overflow routes to D3
-  let todayVolumeEur = 0;
-  if (normalizedTier === "D0_LIMITED") {
-    const startOfDayUtc = new Date();
-    startOfDayUtc.setUTCHours(0, 0, 0, 0);
-    const recent = await db(
-      config,
-      `payments?select=amount&license_id=eq.${lic.id}&currency=eq.EUR&status=in.(PROCESSING,PENDING,REQUIRES_ACTION,SUCCEEDED)&created_at=gte.${encodeURIComponent(startOfDayUtc.toISOString())}`,
-    );
-    if (Array.isArray(recent)) {
-      todayVolumeEur = recent.reduce((acc, row) => acc + Number(row.amount || 0), 0);
-    }
+  // Concurrency-safe reservation + idempotency replay via PostgreSQL advisory lock RPC
+  const reserved = (await rpc(config, "reserve_mbway_payment", {
+    p_merchant_id: keyRow.merchant_id,
+    p_license_id: lic.id,
+    p_tier_code: normalizedTier,
+    p_amount: amount,
+    p_currency: currency,
+    p_reference: reference,
+    p_idempotency_key: idempotency,
+    p_daily_limit_eur: 200,
+  })) as Json;
+
+  const payment = reserved.payment as Json;
+  const settlementMode = (reserved.settlement_mode === "D0" ? "D0" : "D3") as "D0" | "D3";
+
+  if (reserved.replayed === true) {
+    return json(res, 200, {
+      data: {
+        payment_id: payment.id,
+        status: payment.status,
+        checkout_url: null,
+        amount: Number(payment.amount),
+        currency: payment.currency,
+        merchant_reference: payment.merchant_reference,
+        settlement_mode: settlementMode,
+      },
+      idempotent_replay: true,
+    });
   }
 
-  const routed = resolveStoreWithLimits(normalizedTier, todayVolumeEur, amount);
+  const routed = resolveStoreWithLimits(
+    normalizedTier,
+    reserved.d0_overflow === true ? 200 : Number(reserved.today_volume_eur_before ?? 0),
+    amount,
+  );
   if (!routed) {
+    await db(config, `payments?id=eq.${payment.id}`, { method: "PATCH", body: JSON.stringify({ status: "FAILED" }) }).catch(() => {});
     return fail(res, 503, "PROCESSING_UNAVAILABLE", "O processamento não está disponível para esta licença neste momento.");
   }
 
   const amountMinor = Math.round(amount * 100);
-  const paymentRows = await db(config, "payments", {
-    method: "POST",
-    headers: { prefer: "return=representation" },
-    body: JSON.stringify({
-      merchant_id: keyRow.merchant_id,
-      license_id: lic.id,
-      settlement_mode: routed.settlementMode,
-      amount,
-      currency,
-      status: "PROCESSING",
-      merchant_reference: reference,
-      idempotency_key: idempotency,
-      metadata: {
-        license_id: lic.id,
-        settlement_mode: routed.settlementMode,
-        d0_overflow: routed.d0OverflowApplied,
-      },
-    }),
-  });
-  const payment = Array.isArray(paymentRows) ? paymentRows[0] : paymentRows;
 
   const upstream = await createXpayCheckoutSession(
     {
@@ -739,6 +740,12 @@ export async function handleBillingRequest(req:IncomingMessage,res:ServerRespons
     if(req.method==="GET"&&path==="/api/billing/orders"){await myOrders(req,res,config,url);return true;}
     if(req.method==="GET"&&path.startsWith("/api/billing/orders/")&&(path.split("/").pop()||"").length===36){await orderDetail(req,res,config,url);return true;}
     if(req.method==="GET"&&path==="/api/licenses/me"){await myOrders(req,res,config,url);return true;}
+    if(req.method==="GET"&&path==="/api/licenses/balances"){
+      const {merchant}=await merchantContext(req,config);
+      const rows=await db(config,`license_virtual_balances?merchant_id=eq.${merchant.id}&order=tier_code.asc`);
+      json(res,200,{data:rows});
+      return true;
+    }
     if(req.method==="POST"&&path==="/api/webhooks/misticpay"){await misticWebhook(req,res,config,url);return true;}
     if(req.method==="POST"&&path==="/api/webhooks/xpay"){await xpayWebhook(req,res,config);return true;}
     if(req.method==="POST"&&path==="/api/providers/stripe/connect"){fail(res,410,"PROVIDER_SETUP_RETIRED","A configuração direta de meios de pagamento não está disponível nesta fase.");return true;}
