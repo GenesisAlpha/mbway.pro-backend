@@ -441,16 +441,81 @@ async function createXpayBridgedPayment(req: IncomingMessage, res: ServerRespons
   }
 
   // Concurrency-safe reservation + idempotency replay via PostgreSQL advisory lock RPC
-  const reserved = (await rpc(config, "reserve_mbway_payment", {
-    p_merchant_id: keyRow.merchant_id,
-    p_license_id: lic.id,
-    p_tier_code: normalizedTier,
-    p_amount: amount,
-    p_currency: currency,
-    p_reference: reference,
-    p_idempotency_key: idempotency,
-    p_daily_limit_eur: 200,
-  })) as Json;
+  let reserved: Json;
+  try {
+    reserved = (await rpc(config, "reserve_mbway_payment", {
+      p_merchant_id: keyRow.merchant_id,
+      p_license_id: lic.id,
+      p_tier_code: normalizedTier,
+      p_amount: amount,
+      p_currency: currency,
+      p_reference: reference,
+      p_idempotency_key: idempotency,
+      p_daily_limit_eur: 200,
+    })) as Json;
+  } catch (err) {
+    // Fallback if DB still has legacy claim.role check before migration 0016 is applied
+    if (!(err instanceof SupabaseError) || !String(err.message).includes("SERVICE_ROLE_REQUIRED")) {
+      throw err;
+    }
+    const existing = await db(
+      config,
+      `payments?select=*&merchant_id=eq.${keyRow.merchant_id}&idempotency_key=eq.${encodeURIComponent(idempotency)}&limit=1`,
+    );
+    if (existing?.[0]) {
+      reserved = {
+        replayed: true,
+        payment: existing[0],
+        settlement_mode: existing[0].settlement_mode || "D3",
+        d0_overflow: Boolean(existing[0].metadata?.d0_overflow),
+      };
+    } else {
+      let todayVolumeEur = 0;
+      if (normalizedTier === "D0_LIMITED" && currency === "EUR") {
+        const startOfDayUtc = new Date();
+        startOfDayUtc.setUTCHours(0, 0, 0, 0);
+        const recent = await db(
+          config,
+          `payments?select=amount&license_id=eq.${lic.id}&currency=eq.EUR&status=in.(PROCESSING,PENDING,REQUIRES_ACTION,SUCCEEDED)&created_at=gte.${encodeURIComponent(startOfDayUtc.toISOString())}`,
+        );
+        if (Array.isArray(recent)) {
+          todayVolumeEur = recent.reduce((acc, row) => acc + Number(row.amount || 0), 0);
+        }
+      }
+      const routePreview = resolveStoreWithLimits(normalizedTier, todayVolumeEur, amount);
+      if (!routePreview) {
+        return fail(res, 503, "PROCESSING_UNAVAILABLE", "O processamento não está disponível para esta licença neste momento.");
+      }
+      const inserted = await db(config, "payments", {
+        method: "POST",
+        headers: { prefer: "return=representation" },
+        body: JSON.stringify({
+          merchant_id: keyRow.merchant_id,
+          license_id: lic.id,
+          settlement_mode: routePreview.settlementMode,
+          amount,
+          currency,
+          status: "PROCESSING",
+          merchant_reference: reference,
+          idempotency_key: idempotency,
+          metadata: {
+            license_id: lic.id,
+            tier_code: normalizedTier,
+            settlement_mode: routePreview.settlementMode,
+            d0_overflow: routePreview.d0OverflowApplied,
+            today_volume_eur_before: todayVolumeEur,
+          },
+        }),
+      });
+      reserved = {
+        replayed: false,
+        payment: Array.isArray(inserted) ? inserted[0] : inserted,
+        settlement_mode: routePreview.settlementMode,
+        d0_overflow: routePreview.d0OverflowApplied,
+        today_volume_eur_before: todayVolumeEur,
+      };
+    }
+  }
 
   const payment = reserved.payment as Json;
   const settlementMode = (reserved.settlement_mode === "D0" ? "D0" : "D3") as "D0" | "D3";
