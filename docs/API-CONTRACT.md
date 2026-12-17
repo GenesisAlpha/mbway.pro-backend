@@ -1,78 +1,49 @@
-# MBWAY.PRO API Contract — Initial
+# MBWAY.PRO API Contract (Current `/api` Routes — EXEC-003)
 
-All endpoints are versioned under /api/v1. Responses are MBWAY.PRO domain objects. Never expose provider names, provider account labels, internal routing decisions, upstream references or upstream error messages to merchant clients.
+Base URL: `https://api.mbway.pro`
 
-## Public / auth
+All active runtime handlers are served under `/api/*` (and health probes under `/health/*`). Responses are MBWAY.PRO domain objects and never expose internal provider names, upstream Store codes, credentials, or internal routing errors to merchant clients.
 
-- POST /api/v1/auth/register
-- POST /api/v1/auth/login (or Supabase Auth flow)
-- GET /api/v1/me
-- POST /api/v1/merchants
-- PATCH /api/v1/merchants/me/profile
-- GET /api/v1/merchants/me/onboarding
-- POST /api/v1/merchants/me/reservations/quote
-- POST /api/v1/merchants/me/reservations
-- GET /api/v1/merchants/me/reservations/:id
-- GET /api/v1/merchants/me/dashboard
-- GET /api/v1/merchants/me/transactions
-- GET /api/v1/merchants/me/api-keys
-- POST /api/v1/merchants/me/api-keys (ACTIVE only)
-- POST /api/v1/merchants/me/api-keys/:id/revoke
+## Health & Public Catalog
+- `GET /health/live` — Liveness probe
+- `GET /health/ready` — Readiness probe (verifies Supabase & catalog)
+- `GET /api/catalog` — Public active license tiers (`D0_LIMITED`, `D0_UNLIMITED`, `D3_UNLIMITED`)
 
-## Merchant payment API
+## Authentication & Merchant Profile
+- `POST /api/auth/signup` — Merchant registration (requires email, password, WhatsApp or Telegram contact)
+- `POST /api/auth/login` — Merchant login (Supabase Auth)
+- `GET /api/me` — Authenticated merchant profile & session status (`Authorization: Bearer <jwt>`)
 
-- POST /api/v1/payments
-- GET /api/v1/payments/:id
-- POST /api/v1/webhooks/merchant-endpoints (merchant registers their own callback URL)
-- GET /api/v1/events
+## Licenses, Virtual Balances & License-Scoped API Keys
+- `GET /api/licenses/me` — List merchant's active licenses (`id`, `public_code`, `tier_code`, `account_reference`, `status`)
+- `GET /api/licenses/balances` — Per-license virtual balances with `D0` and `D3` settlement separation
+- `GET /api/merchant/api-keys` — List merchant's license-scoped API keys (metadata & prefix only)
+- `POST /api/merchant/api-keys` — Issue/rotate a license-scoped API key (`{ "license_id": "<uuid>", "label": "..." }`)
+- `DELETE /api/merchant/api-keys/:id` — Revoke an active API key
 
-Merchant request example:
-{
-  "method": "card",
-  "amount": 125.00,
-  "currency": "EUR",
-  "customer": { "name": "Example Customer", "email": "customer@example.test" },
-  "reference": "ORDER-1001",
-  "metadata": { "order": "1001" }
-}
+## Platform License Billing
+- `POST /api/billing/checkout` — Create license checkout order (V2 idempotent multi-license cart when `MBWAY_LICENSE_ENGINE_V2=true`)
+- `GET /api/billing/orders` — List merchant's license orders
+- `GET /api/billing/orders/:id` — Order detail & payment status
+- `POST /api/billing/orders/:id/reconcile` — Trigger reconciliation check (never auto-confirms without independent provider verification)
 
-The response contains an MBWAY.PRO payment ID, status, amount, currency and customer-facing next action. It must not contain provider, account, route, upstream transaction ID or upstream fees.
+## Merchant Payment Processing (XPAY S2S Bridge)
+- `POST /api/payments` — Create hosted checkout session for a customer payment
+  - Required headers:
+    - `x-mbway-api-key: mbp_live_<license_scoped_key>`
+    - `idempotency-key: <unique_key_8_to_120_chars>`
+  - Body: `{ "amount": 5.00, "currency": "EUR", "reference": "ORDER-001", "customer": { "email": "...", "name": "..." } }`
+  - Returns `201` with `{ data: { payment_id, status: "REQUIRES_ACTION", checkout_url, amount, currency, merchant_reference, settlement_mode } }`
+  - Note: `D0_LIMITED` enforces a concurrency-safe 200 EUR/day UTC cap via PostgreSQL advisory lock; overflow automatically settles as `D3`.
+- `GET /api/payments` — List merchant payments (`Authorization: Bearer <jwt>`)
 
-## Admin-only
+## Webhooks (Server-to-Server)
+- `POST /api/webhooks/xpay` — Signed XPAY webhook receiver (`x-xpay-signature`, ±300s replay protection, deterministic dedupe in `webhook_inbox`)
+- `POST /api/webhooks/misticpay?token=<token>` — Signed MisticPay license billing webhook receiver
 
-- GET /api/v1/admin/providers/catalog
-- GET /api/v1/admin/provider-connections
-- POST /api/v1/admin/provider-connections
-- POST /api/v1/admin/provider-connections/:id/validate
-- POST /api/v1/admin/provider-connections/:id/refresh
-- POST /api/v1/admin/provider-connections/:id/disable
-- GET /api/v1/admin/provider-connections/:id/status
-- GET /api/v1/admin/routing/policies
-- POST /api/v1/admin/routing/policies
-- PATCH /api/v1/admin/routing/policies/:id
-- GET /api/v1/admin/routing/merchants/:merchantId
-- PUT /api/v1/admin/routing/merchants/:merchantId/overrides
-- POST /api/v1/admin/merchants/:merchantId/activate
-- POST /api/v1/admin/merchants/:merchantId/suspend
-- GET /api/v1/admin/reservations
-- GET /api/v1/admin/reconciliation
-- GET /api/v1/admin/audit-logs
+## Admin Endpoints
+- `GET /api/admin/billing` — Admin view of platform license orders & payments (requires `SUPER_ADMIN` / `FINANCE_ADMIN` / `OPERATIONS_ADMIN`)
 
-## Webhooks
-
-- POST /api/v1/webhooks/providers/:adapterKey
-- POST /api/v1/webhooks/reservations/misticpay
-
-Provider webhook routes are server-to-server only. Store raw payload securely with retention controls, verify signatures where available, deduplicate and enqueue processing. If signature verification is not supported by a provider, fetch the transaction status through the provider API before applying any financial state change.
-
-## API rules
-
-- Require authentication and RBAC.
-- Require idempotency for payment and reservation creation.
-- Validate amount > 0, supported currency and merchant limits.
-- Use integer minor units or PostgreSQL numeric; never floating point for money.
-- Return generic error codes to merchants.
-- Keep detailed provider diagnostics in restricted internal logs.
-- Use correlation IDs on all requests.
-- Rate-limit auth, onboarding, checkout and payment endpoints.
-- Never return secrets, internal provider IDs or routing metadata.
+## Retired Legacy Endpoints (`410 Gone`)
+- `GET /api/providers` — Retired (routing & processing are managed centrally)
+- `POST /api/providers/stripe/connect` — Retired
